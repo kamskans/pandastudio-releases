@@ -1,0 +1,70 @@
+# Verify Intel Mac build: runs the PandaStudio x64 Mac app natively on an
+# Intel Mac, before a release is published.
+#
+# Lives in kamskans/pandastudio-releases (.github/workflows/), which is public
+# (free macOS runners) and whose own token can read its draft releases. The
+# source of truth is kamskans/openscreen .github/release-checks/; copy it
+# over when it changes.
+#
+# Why here and not on the build Mac: running the Intel app on Apple silicon
+# needs Rosetta, which makes macOS 27 warn that "PandaStudio includes a
+# component that will not open in macOS 28", and macOS 28 has no Rosetta for
+# it. build/after-pack.cjs skips these two checks for x64 on an arm64 build
+# machine; this run is where they happen.
+#
+# Release step: after every asset is uploaded to the DRAFT release,
+#   gh workflow run "Verify Intel Mac build" --repo kamskans/pandastudio-releases -f version=<version>
+# and publish only when it passes.
+
+name: Verify Intel Mac build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to check, without the v (e.g. 2.1.107)"
+        required: true
+
+permissions:
+  contents: write # read draft releases
+
+jobs:
+  verify:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Download the x64 zip from the release
+        run: |
+          set -euo pipefail
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" \
+            --pattern "PandaStudio-Mac-x64-$VERSION-Installer.zip" --dir dl
+          ditto -x -k "dl/PandaStudio-Mac-x64-$VERSION-Installer.zip" app
+          ls app
+
+      - name: Intel build, signed and notarized
+        run: |
+          set -euo pipefail
+          APP="app/PandaStudio.app"
+          uname -m
+          file "$APP/Contents/MacOS/PandaStudio" | tee /dev/stderr | grep -q x86_64
+          codesign --verify --deep --strict "$APP"
+          xcrun stapler validate "$APP"
+          spctl -a -vv "$APP"
+
+      - name: Main-process bytecode loads (V8 self-check)
+        run: |
+          set -euo pipefail
+          UD=$(mktemp -d)
+          PANDASTUDIO_BYTECODE_SELFTEST=1 "app/PandaStudio.app/Contents/MacOS/PandaStudio" \
+            --no-sandbox --user-data-dir="$UD" 2>&1 | tee bytecode.log
+          grep -q "\[bytecode\] ok" bytecode.log
+
+      - name: Transcription helper starts ONNX Runtime
+        run: |
+          set -euo pipefail
+          H="app/PandaStudio.app/Contents/Resources/native/transcribe-helper/x64/transcribe-helper"
+          "$H" --check-runtime | tee runtime.log
+          grep -q '"runtime"' runtime.log
